@@ -45,9 +45,14 @@ DAY_ROLLOVER = timedelta(hours=5)
 
 FLOAT_COLS = {"price", "quantity", "delta", "yes_price", "no_price", "count", "remaining_count",
               "yes_bid_dollars", "yes_ask_dollars", "price_dollars", "volume_fp", "open_interest_fp"}
-INT_COLS = {"clock"}
+INT_COLS = {"clock", "sid", "seq", "expected_seq", "got_seq"}
 TIME_COLS = {"ts", "kalshi_ts"}
 TS_TYPE = pa.timestamp("us", tz="UTC")
+
+# Columns the recorder added on 2026-12-05 (Kalshi time on every channel, subscription sequence
+# numbers). Files written before then lack them; they're added as nulls so a day that spans the
+# upgrade still compacts. Any other new column is still refused.
+OPTIONAL_COLS = {"kalshi_ts": TS_TYPE, "sid": pa.int64(), "seq": pa.int64()}
 
 ROW_GROUP_ROWS = 100_000      # flush an event's buffer to its file at this many rows
 MAX_BUFFERED_ROWS = 300_000   # flush everything if total buffered rows exceed this
@@ -117,12 +122,20 @@ def typed(table: pa.Table) -> pa.Table:
             except pa.ArrowInvalid as e:
                 raise pa.ArrowInvalid(f"column {name!r}: {e}") from None
         elif name in TIME_COLS and pa.types.is_timestamp(col.type):
-            col = pc.cast(col, TS_TYPE)
+            col = pc.cast(col, TS_TYPE, safe=False)     # ns -> us: truncate sub-µs digits
         elif name in FLOAT_COLS and not pa.types.is_floating(col.type) and not pa.types.is_null(col.type):
             col = pc.cast(col, pa.float64())
         cols.append(col)
         names.append(name)
     return pa.Table.from_arrays(cols, names=names)
+
+
+def with_optional(table: pa.Table) -> pa.Table:
+    """Add any missing OPTIONAL_COLS as typed nulls (files from before the recorder upgrade)."""
+    for name, typ in OPTIONAL_COLS.items():
+        if name not in table.column_names:
+            table = table.append_column(pa.field(name, typ), pa.nulls(table.num_rows, typ))
+    return table
 
 
 def _conform(table: pa.Table, schema: pa.Schema) -> pa.Table:
@@ -199,7 +212,7 @@ def compact_group(s3, bucket, sport, channel, date, sources, delete=False, dry_r
             if "market_ticker" not in t.column_names:
                 stats["skipped"] += 1
                 continue
-            t = typed(t)                                  # raises before anything is uploaded
+            t = with_optional(typed(t))                   # raises before anything is uploaded
             event = pc.replace_substring_regex(t["market_ticker"], r"-[^-]*$", "")
             t = t.drop_columns([c for c in ("event_ticker",) if c in t.column_names]).append_column("event_ticker", event)
             for e in pc.unique(event).to_pylist():

@@ -156,3 +156,25 @@ def test_column_empty_in_first_file_then_filled(s3):
     assert res["failed_groups"] == 0
     r = hist(s3, GM, "market_lifecycle").result
     assert r.isna().tolist() == [True, False] and r.iloc[1] == "yes"
+
+
+def test_day_spanning_recorder_upgrade_compacts(s3):
+    """Old files (strings, no kalshi_ts/sid/seq) + new files (typed, ns timestamps, sid/seq) in one day."""
+    delta_file(s3, 1, [{k: v for k, v in row(f"{GM}-PHI", 1).items() if k != "kalshi_ts"}])
+    new = pd.DataFrame([{"ts": pd.Timestamp("2026-12-04T19:00:00.123456789Z"), "market_ticker": f"{GM}-PHI",
+                         "side": "yes", "price": "0.4300", "delta": "2.00", "clock": 5,
+                         "kalshi_ts": pd.Timestamp("2026-12-04T19:00:00.120Z"), "sid": 1, "seq": 9,
+                         "event_ticker": GM}]).astype({"sid": "Int64", "seq": "Int64", "clock": "Int64"})
+    put(s3, f"kalshi/live/sport=nba/channel=orderbook_delta/date={D}/2000.parquet", new)
+    res = compact(s3, "b", before="2026-12-05")
+    assert res["failed_groups"] == 0, res["failures"]
+    g = hist(s3, GM)
+    assert len(g) == 2 and g.kalshi_ts.isna().tolist() == [True, False]
+    assert g.seq.isna().tolist() == [True, False] and g.seq.iloc[1] == 9
+    assert g.ts.iloc[1] == pd.Timestamp("2026-12-04T19:00:00.123456Z")     # truncated to µs
+
+
+def test_recorder_gap_files_are_not_compacted(s3):
+    put(s3, f"kalshi/recorder/channel=gap/date={D}/1.parquet", pd.DataFrame([{"ts": "x", "sid": 1}]))
+    res = compact(s3, "b", before="2026-12-05")
+    assert res.get("files", 0) == 0 and any(k.startswith("kalshi/recorder/") for k in s3.objects)

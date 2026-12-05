@@ -19,10 +19,25 @@ Memory stays at a few hundred MB however big the night was. Each game's file is 
 checked; the group's row counts must add up exactly; then a manifest is written. Groups with a
 manifest are never rebuilt, so re-runs can't duplicate data.
 
+## Trade recovery
+After compaction, each compacted day (without a recovery marker) gets its trade history
+completed from Kalshi's public REST trade history (`compactor/trades.py`): every recorded trade
+gets Kalshi's own timestamp (`kalshi_ts`, matched by `trade_id`), trades the recorder never
+received are added with `source="rest"` (and `ts` null), and the file is re-sorted by Kalshi time.
+Marker: `kalshi/history/_manifests/sport=S/channel=trade_recovery/date=D.json`. No Kalshi keys
+needed. Dec 4 dry run: ~6.5 min, 1,764 REST calls; recovered 3.5–5.4% missing trades per sport
+(more for NFL, whose markets traded before the recorder started that day).
+
+## Schema changes
+Columns the recorder added on 2026-12-05 (`kalshi_ts` on every channel, `sid`/`seq`) are filled
+with nulls for older files, so a day spanning the upgrade compacts. Any other new column still
+aborts the group (nothing is silently dropped). `kalshi/recorder/` (sequence-gap log) is not compacted.
+
 ## Run
 ```
 python -m compactor              # compact all finished sports days
 python -m compactor --dry-run    # read/type/split only, upload nothing
+python -m compactor --no-trade-recovery
 ```
 Env: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_S3_BUCKET`, `AWS_REGION`,
 `COMPACT_DELETE_SOURCES=true` to delete live files after their group is compacted (default off).
