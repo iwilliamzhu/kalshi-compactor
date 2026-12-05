@@ -1,0 +1,8 @@
+[build]
+builder = "DOCKERFILE"
+
+[deploy]
+# Railway cron runs in UTC. 12:00 UTC = 6am CST / 7am CDT — always after the 5am CT
+# sports-day rollover, so last night's games are complete.
+cronSchedule = "0 12 * * *"
+restartPolicyType = "NEVER"
