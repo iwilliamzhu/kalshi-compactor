@@ -5,7 +5,7 @@ import json
 import pandas as pd
 import pyarrow.parquet as pq
 
-from compactor.compact import compact, history_key
+from compactor.compact import compact, game_of, history_key
 from compactor.trades import day_window, recover_day, recovery_key
 from tests.test_compact import FakeS3, put
 
@@ -37,7 +37,7 @@ def recorded(tid, mkt, ts):
 
 
 def hist(s3):
-    return pq.read_table(io.BytesIO(s3.objects[history_key("nba", EV, "trade", D)])).to_pandas()
+    return pq.read_table(io.BytesIO(s3.objects[history_key("trade", "nba", D, game_of(EV))])).to_pandas()
 
 
 def setup(s3):
@@ -69,12 +69,12 @@ def test_rerun_is_skipped_and_idempotent():
     s3 = FakeS3()
     rest = setup(s3)
     recover_day(s3, "b", "nba", D, rest)
-    before = s3.objects[history_key("nba", EV, "trade", D)]
+    before = s3.objects[history_key("trade", "nba", D, game_of(EV))]
     assert recover_day(s3, "b", "nba", D, rest)["status"] == "already recovered"
     del s3.objects[recovery_key("nba", D)]                                # even without the marker:
     r = recover_day(s3, "b", "nba", D, rest)
     assert r["added"] == 0 and len(hist(s3)) == 3
-    assert s3.objects[history_key("nba", EV, "trade", D)] == before
+    assert s3.objects[history_key("trade", "nba", D, game_of(EV))] == before
 
 
 def test_event_with_no_recorded_trades_gets_a_file():
@@ -93,3 +93,24 @@ def test_day_window_is_5am_central():
     s, e = day_window("2026-12-04")
     assert pd.Timestamp(s, unit="s", tz="UTC") == pd.Timestamp("2026-12-04T11:00Z")   # 5am CST
     assert e - s == 86400
+
+
+def test_game_with_several_series_recovers_into_one_file():
+    s3 = FakeS3()
+    sp, tot = f"{EV}-ATL5", "KXNBATOTAL-26DEC04PHIATL-220"
+    put(s3, f"kalshi/live/sport=nba/channel=trade/date={D}/1.parquet", pd.DataFrame(
+        [recorded("a", sp, "2026-12-05T00:10:00.100+00:00"),
+         {**recorded("t", tot, "2026-12-05T00:13:00.100+00:00"), "event_ticker": "KXNBATOTAL-26DEC04PHIATL"}]))
+    compact(s3, "b", before="2026-12-05")
+
+    class TwoSeries(FakeRest):
+        def event_markets(self, event):
+            return [{"ticker": t, "volume_fp": "1"} for t in self.trades_by_market if t.startswith(event + "-")]
+    rest = TwoSeries({sp: [rest_trade("a", sp, "2026-12-05T00:10:00.050Z")],
+                      tot: [rest_trade("t", tot, "2026-12-05T00:13:00.050Z"),
+                            rest_trade("u", tot, "2026-12-05T00:14:00.000Z")]})
+    r = recover_day(s3, "b", "nba", D, rest)
+    assert r["games"] == 1 and r["added"] == 1 and r["kalshi_ts_filled"] == 2
+    h = hist(s3)
+    assert h.trade_id.tolist() == ["a", "t", "u"]
+    assert h.event_ticker.tolist() == [EV, "KXNBATOTAL-26DEC04PHIATL", "KXNBATOTAL-26DEC04PHIATL"]

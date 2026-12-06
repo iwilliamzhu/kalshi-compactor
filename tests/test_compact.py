@@ -8,9 +8,10 @@ import pyarrow as pa
 import pytest
 
 import compactor.compact as C
-from compactor.compact import compact, history_key, manifest_key, sports_day
+from compactor.compact import compact, game_of, history_key, manifest_key, sports_day
 
 D, GM, TT = "2026-12-04", "KXNBAGAME-26DEC04PHIATL", "KXNBATEAMTOTAL-26DEC04PHIATL"
+OTHER = "KXNBAGAME-26DEC04SASDAL"     # a different game
 
 
 class FakeS3:
@@ -45,7 +46,8 @@ def put(s3, key, df):
 
 
 def hist(s3, event, channel="orderbook_delta", date=D):
-    return pd.read_parquet(io.BytesIO(s3.objects[history_key("nba", event, channel, date)]))
+    """The history file holding `event` (one file per game: all its series together)."""
+    return pd.read_parquet(io.BytesIO(s3.objects[history_key(channel, "nba", date, game_of(event))]))
 
 
 def delta_file(s3, n, rows):
@@ -62,30 +64,34 @@ def s3():
     return FakeS3()
 
 
-def test_splits_by_event_types_columns_and_writes_manifest(s3):
-    delta_file(s3, 1, [row(f"{GM}-PHI", 1), row(f"{TT}-PHI112", 2, kts="")])
+def test_splits_by_game_types_columns_and_writes_manifest(s3):
+    delta_file(s3, 1, [row(f"{GM}-PHI", 1), row(f"{TT}-PHI112", 2, kts=""), row(f"{OTHER}-SAS", 4)])
     delta_file(s3, 2, [row(f"{GM}-ATL", 3, price="0.5800", delta="0.01")])
     put(s3, f"kalshi/live/sport=nba/channel=orderbook_delta/date=2026-12-05/9.parquet",   # today: untouched
         pd.DataFrame([row(f"{GM}-PHI", 9)]))
     res = compact(s3, "b", before="2026-12-05")
-    assert res["rows"] == 3 and res["events"] == 2 and res["failed_groups"] == 0
-    g = hist(s3, GM)
-    assert g.market_ticker.tolist() == [f"{GM}-PHI", f"{GM}-ATL"]            # chronological source order
-    assert g.price.dtype == "float64" and g.delta.tolist() == [-16.0, 0.01]
+    assert res["rows"] == 4 and res["games"] == 2 and res["failed_groups"] == 0
+    assert history_key("orderbook_delta", "nba", D, "26DEC04PHIATL") == \
+        "kalshi/history/channel=orderbook_delta/sport=nba/date=2026-12-04/game=26DEC04PHIATL/part-0.parquet"
+    g = hist(s3, GM)                                                          # both series of the game, one file
+    assert g.market_ticker.tolist() == [f"{GM}-PHI", f"{TT}-PHI112", f"{GM}-ATL"]   # chronological source order
+    assert g.event_ticker.tolist() == [GM, TT, GM]
+    assert g.price.dtype == "float64" and g.delta.tolist() == [-16.0, -16.0, 0.01]
     assert g.clock.dtype == "int64" and str(g.ts.dtype).startswith("datetime64")
-    t = hist(s3, TT)
-    assert t.kalshi_ts.isna().tolist() == [True] and set(t.event_ticker) == {TT}
-    m = json.loads(s3.objects[manifest_key("nba", "orderbook_delta", D)])
-    assert m["rows"] == 3 and m["events"] == {GM: 2, TT: 1} and len(m["sources"]) == 2
+    assert g.kalshi_ts.isna().tolist() == [False, True, False]
+    assert hist(s3, OTHER).market_ticker.tolist() == [f"{OTHER}-SAS"]
+    m = json.loads(s3.objects[manifest_key("orderbook_delta", "nba", D)])
+    assert m["rows"] == 4 and m["games"] == {"26DEC04PHIATL": 3, "26DEC04SASDAL": 1}
+    assert m["events"] == {GM: 2, TT: 1, OTHER: 1} and len(m["sources"]) == 2
     assert any("date=2026-12-05" in k for k in s3.objects)                    # today's file still there
 
 
 def test_rerun_with_manifest_does_not_rebuild_or_duplicate(s3):
     delta_file(s3, 1, [row(f"{GM}-PHI", 1)])
     compact(s3, "b", before="2026-12-05")
-    before = s3.objects[history_key("nba", GM, "orderbook_delta", D)]
+    before = s3.objects[history_key("orderbook_delta", "nba", D, game_of(GM))]
     res = compact(s3, "b", before="2026-12-05")
-    assert res["rows"] == 0 and s3.objects[history_key("nba", GM, "orderbook_delta", D)] == before
+    assert res["rows"] == 0 and s3.objects[history_key("orderbook_delta", "nba", D, game_of(GM))] == before
 
 
 def test_delete_after_manifest_and_resume_deletion(s3):

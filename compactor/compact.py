@@ -1,19 +1,23 @@
 """
-Streaming compaction of kalshi-recorder live files into per-event history files.
+Streaming compaction of kalshi-recorder live files into per-game history files.
 
-  source  kalshi/live/sport=S/channel=C/date=D/{epoch_ms}.parquet        one file per sport/channel/flush
-  target  kalshi/history/sport=S/event=E/channel=C/date=D/part-0.parquet one file per event/channel/day
-  record  kalshi/history/_manifests/sport=S/channel=C/date=D.json        what went into a group's files
+  source  kalshi/live/sport=S/channel=C/date=D/{epoch_ms}.parquet                one file per sport/channel/flush
+  target  kalshi/history/channel=C/sport=S/date=D/game=G/part-0.parquet          one file per channel/game/day
+  record  kalshi/history/_manifests/channel=C/sport=S/date=D.json                what went into a group's files
 
 date = US sports day in Central time (rolls over at 5am CT), as written by the recorder.
+game = the event ticker without its series, e.g. 26DEC05BOSDET: one file holds every series of
+       that game (game winner, spread, total, team totals); market_ticker / event_ticker say which.
+Channel first, so cross-game studies (one channel over many games/days) list only what they need.
 
 Memory stays bounded however big a day is: source files are read one at a time, typed with
-pyarrow, split by event, and appended to one local ParquetWriter per event. Finished event
-files are uploaded, checked against their Parquet metadata, and recorded in a manifest.
+pyarrow, split by game, and appended to one local ParquetWriter per game. Finished game
+files are uploaded, checked against their Parquet metadata, and recorded in a manifest
+(rows per game and per event).
 
 Safety:
   * strict typing: any non-empty value that doesn't parse aborts the group before upload/delete
-  * row counts must add up: rows read from sources == rows written across the group's event files
+  * row counts must add up: rows read from sources == rows written across the group's game files
   * a group with a manifest is done: re-runs never rebuild it (no duplicates); they only finish
     deleting its listed sources (if delete is on). Sources not in the manifest are left alone.
   * a group without a manifest is rebuilt from scratch (overwrites any partial history)
@@ -54,7 +58,7 @@ TS_TYPE = pa.timestamp("us", tz="UTC")
 # upgrade still compacts. Any other new column is still refused.
 OPTIONAL_COLS = {"kalshi_ts": TS_TYPE, "sid": pa.int64(), "seq": pa.int64()}
 
-ROW_GROUP_ROWS = 100_000      # flush an event's buffer to its file at this many rows
+ROW_GROUP_ROWS = 100_000      # flush a game's buffer to its file at this many rows
 MAX_BUFFERED_ROWS = 300_000   # flush everything if total buffered rows exceed this
 _PART = re.compile(r"(\w+)=([^/]+)")
 
@@ -64,12 +68,17 @@ def sports_day(now: datetime | None = None) -> str:
     return (now.astimezone(LOCAL_TZ) - DAY_ROLLOVER).strftime("%Y-%m-%d")
 
 
-def history_key(sport, event, channel, date):
-    return f"{HISTORY}/sport={sport}/event={event}/channel={channel}/date={date}/part-0.parquet"
+def history_key(channel, sport, date, game):
+    return f"{HISTORY}/channel={channel}/sport={sport}/date={date}/game={game}/part-0.parquet"
 
 
-def manifest_key(sport, channel, date):
-    return f"{HISTORY}/_manifests/sport={sport}/channel={channel}/date={date}.json"
+def manifest_key(channel, sport, date):
+    return f"{HISTORY}/_manifests/channel={channel}/sport={sport}/date={date}.json"
+
+
+def game_of(event: str) -> str:
+    """KXNBASPREAD-26DEC05BOSDET -> 26DEC05BOSDET (event ticker without its series)."""
+    return event.split("-", 1)[1] if "-" in event else event
 
 
 # ---------------------------------------------------------------- S3 helpers
@@ -149,36 +158,36 @@ def _conform(table: pa.Table, schema: pa.Schema) -> pa.Table:
 
 
 # ---------------------------------------------------------------- one group
-class _EventFiles:
-    """One local ParquetWriter per event, with bounded in-memory buffers."""
+class _GameFiles:
+    """One local ParquetWriter per game (key), with bounded in-memory buffers."""
 
     def __init__(self, tmpdir):
         self.tmpdir = tmpdir
         self.writers, self.paths, self.rows = {}, {}, defaultdict(int)
         self.buf, self.buf_rows = defaultdict(list), defaultdict(int)
 
-    def add(self, event, table):
-        self.buf[event].append(table)
-        self.buf_rows[event] += table.num_rows
-        if self.buf_rows[event] >= ROW_GROUP_ROWS:
-            self._flush(event)
+    def add(self, key, table):
+        self.buf[key].append(table)
+        self.buf_rows[key] += table.num_rows
+        if self.buf_rows[key] >= ROW_GROUP_ROWS:
+            self._flush(key)
         if sum(self.buf_rows.values()) > MAX_BUFFERED_ROWS:
             for e in list(self.buf):
                 self._flush(e)
 
-    def _flush(self, event):
-        if not self.buf[event]:
+    def _flush(self, key):
+        if not self.buf[key]:
             return
-        if event not in self.writers:
-            schema = self.buf[event][0].schema
+        if key not in self.writers:
+            schema = self.buf[key][0].schema
             path = os.path.join(self.tmpdir, f"{len(self.paths)}.parquet")
-            self.writers[event] = pq.ParquetWriter(path, schema, compression="zstd")
-            self.paths[event] = path
-        w = self.writers[event]
-        t = pa.concat_tables([_conform(b, w.schema) for b in self.buf[event]])
+            self.writers[key] = pq.ParquetWriter(path, schema, compression="zstd")
+            self.paths[key] = path
+        w = self.writers[key]
+        t = pa.concat_tables([_conform(b, w.schema) for b in self.buf[key]])
         w.write_table(t)
-        self.rows[event] += t.num_rows
-        self.buf[event], self.buf_rows[event] = [], 0
+        self.rows[key] += t.num_rows
+        self.buf[key], self.buf_rows[key] = [], 0
 
     def close(self):
         for e in list(self.buf):
@@ -189,8 +198,8 @@ class _EventFiles:
 
 
 def compact_group(s3, bucket, sport, channel, date, sources, delete=False, dry_run=False) -> dict:
-    stats = {"rows": 0, "files": 0, "events": 0, "skipped": 0, "deleted": 0, "status": ""}
-    mkey = manifest_key(sport, channel, date)
+    stats = {"rows": 0, "files": 0, "games": 0, "skipped": 0, "deleted": 0, "status": ""}
+    mkey = manifest_key(channel, sport, date)
     if _exists(s3, bucket, mkey):
         m = json.loads(s3.get_object(Bucket=bucket, Key=mkey)["Body"].read())
         done = set(m["sources"])
@@ -205,8 +214,9 @@ def compact_group(s3, bucket, sport, channel, date, sources, delete=False, dry_r
         return stats
 
     with tempfile.TemporaryDirectory() as tmp:
-        files = _EventFiles(tmp)
+        files = _GameFiles(tmp)
         used = []
+        event_rows = defaultdict(int)
         for key in sorted(sources):                      # epoch-ms file names -> chronological
             t = _read_table(s3, bucket, key)
             if "market_ticker" not in t.column_names:
@@ -214,27 +224,30 @@ def compact_group(s3, bucket, sport, channel, date, sources, delete=False, dry_r
                 continue
             t = with_optional(typed(t))                   # raises before anything is uploaded
             event = pc.replace_substring_regex(t["market_ticker"], r"-[^-]*$", "")
+            game = pc.replace_substring_regex(event, r"^[^-]*-", "")
             t = t.drop_columns([c for c in ("event_ticker",) if c in t.column_names]).append_column("event_ticker", event)
-            for e in pc.unique(event).to_pylist():
-                files.add(e, t.filter(pc.equal(t["event_ticker"], e)))
+            for vc in pc.value_counts(event).to_pylist():
+                event_rows[vc["values"]] += vc["counts"]
+            for g in pc.unique(game).to_pylist():
+                files.add(g, t.filter(pc.equal(game, g)))
             stats["rows"] += t.num_rows
             used.append(key)
         paths, rows = files.close()
         if sum(rows.values()) != stats["rows"]:
             raise RuntimeError(f"row count mismatch: read {stats['rows']}, wrote {sum(rows.values())}")
-        stats["files"], stats["events"] = len(used), len(paths)
+        stats["files"], stats["games"] = len(used), len(paths)
         if dry_run or not used:
             stats["status"] = "dry run" if dry_run else "nothing to do"
             return stats
-        for event, path in paths.items():
-            if pq.read_metadata(path).num_rows != rows[event]:
-                raise RuntimeError(f"{event}: local file row count mismatch")
-            hkey = history_key(sport, event, channel, date)
+        for game, path in paths.items():
+            if pq.read_metadata(path).num_rows != rows[game]:
+                raise RuntimeError(f"{game}: local file row count mismatch")
+            hkey = history_key(channel, sport, date, game)
             s3.upload_file(path, bucket, hkey)
             if s3.head_object(Bucket=bucket, Key=hkey)["ContentLength"] != os.path.getsize(path):
                 raise RuntimeError(f"{hkey}: uploaded size mismatch")
     manifest = {"sport": sport, "channel": channel, "date": date, "created": datetime.now(timezone.utc).isoformat(),
-                "rows": stats["rows"], "events": rows, "sources": used}
+                "rows": stats["rows"], "games": rows, "events": dict(event_rows), "sources": used}
     s3.put_object(Bucket=bucket, Key=mkey, Body=json.dumps(manifest).encode(), ContentType="application/json")
     if delete:
         _delete(s3, bucket, used)
@@ -254,7 +267,7 @@ def plan(s3, bucket, before: str) -> dict[tuple, list[str]]:
     groups = defaultdict(list)
     for key in _list(s3, bucket, LIVE):
         p = dict(_PART.findall(key))
-        if {"sport", "channel", "date"} <= p.keys() and "event" not in p and p["date"] < before:
+        if {"sport", "channel", "date"} <= p.keys() and "game" not in p and p["date"] < before:
             groups[(p["sport"], p["channel"], p["date"])].append(key)
     return groups
 
@@ -271,9 +284,9 @@ def compact(s3, bucket, before: str | None = None, delete=False, dry_run=False) 
             log.error("%s/%s/%s FAILED: %s", sport, channel, date, e)
             failures.append(f"{sport}/{channel}/{date}: {e}")
             continue
-        log.info("%s/%s/%s: %s — %d rows from %d files into %d events, %d deleted (%.0fs)",
-                 sport, channel, date, st["status"], st["rows"], st["files"], st["events"], st["deleted"], time.time() - t0)
-        for k in ("rows", "files", "events", "deleted", "skipped"):
+        log.info("%s/%s/%s: %s — %d rows from %d files into %d games, %d deleted (%.0fs)",
+                 sport, channel, date, st["status"], st["rows"], st["files"], st["games"], st["deleted"], time.time() - t0)
+        for k in ("rows", "files", "games", "deleted", "skipped"):
             totals[k] += st[k]
     totals["failed_groups"] = len(failures)
     return {**totals, "failures": failures}

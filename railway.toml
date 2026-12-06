@@ -1,3 +1,5 @@
+# NOTE: Railway no longer applies config files to new services (Config as Code is deprecated).
+# These values are documentation only — set them in the dashboard: Settings -> Deploy.
 [build]
 builder = "DOCKERFILE"
 
