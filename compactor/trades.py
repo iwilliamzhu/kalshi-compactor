@@ -13,7 +13,7 @@ day is compacted we, for every game of that day (all its events: winner, spread,
   * re-upload the game's trade history file sorted by Kalshi time, and check the row count
 
 The `source` column says where each row came from: "ws" (recorded live) or "rest" (recovered).
-A marker  kalshi/history/_manifests/channel=trade_recovery/sport=S/date=D.json  records the
+A marker  kalshi/history/_manifests/sport=S/channel=trade_recovery/date=D.json  records the
 counts; days with a marker are skipped, and rerunning a day is harmless (nothing to add twice).
 The REST endpoint is public: the compactor still needs no Kalshi keys.
 """
@@ -49,7 +49,7 @@ TRADE_FIELDS = [("ts", TS_TYPE), ("market_ticker", pa.string()), ("trade_id", pa
 
 
 def recovery_key(sport, date):
-    return f"{HISTORY}/_manifests/channel=trade_recovery/sport={sport}/date={date}.json"
+    return f"{HISTORY}/_manifests/sport={sport}/channel=trade_recovery/date={date}.json"
 
 
 def day_window(date: str) -> tuple[int, int]:
@@ -174,8 +174,8 @@ def recover_game(s3, bucket, rest: Rest, sport, game, events, date, dry_run=Fals
 def day_games(s3, bucket, sport, date) -> dict[str, list[str]]:
     """game -> its event tickers, for every game with any compacted data this sport/day (manifests)."""
     events = set()
-    for k in _list(s3, bucket, f"{HISTORY}/_manifests/"):
-        if f"/sport={sport}/date={date}.json" in k and "/channel=trade_recovery/" not in k:
+    for k in _list(s3, bucket, f"{HISTORY}/_manifests/sport={sport}/"):
+        if k.endswith(f"/date={date}.json") and "/channel=trade_recovery/" not in k:
             events |= set(json.loads(s3.get_object(Bucket=bucket, Key=k)["Body"].read()).get("events", {}))
     games: dict[str, list[str]] = {}
     for ev in sorted(events):

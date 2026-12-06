@@ -6,13 +6,13 @@ heavy night never touches the recorder's memory.
 
 ```
 kalshi/live/sport=S/channel=C/date=D/{epoch_ms}.parquet                 written by the recorder every flush
-kalshi/history/channel=C/sport=S/date=D/game=G/part-0.parquet           written here, one per channel/game/day
-kalshi/history/_manifests/channel=C/sport=S/date=D.json                 which live files went into a group
+kalshi/history/sport=S/channel=C/date=D/game=G/part-0.parquet           written here, one per channel/game/day
+kalshi/history/_manifests/sport=S/channel=C/date=D.json                 which live files went into a group
 ```
 
 `game` is the event ticker without its series (e.g. `26DEC05BOSDET`): one file holds every
 series of that game (game winner, spread, total, team totals; `event_ticker` / `market_ticker`
-say which). Channel comes first so cross-game studies (one channel over many games and days)
+say which). Sport, then channel, so cross-game studies (one channel over many games and days)
 list only what they need; DuckDB/pyarrow can filter on any of the `key=value` folders. (Before
 2026-12-06 history was per event: `sport=S/event=E/channel=C/date=D/`; `compactor/migrate_layout.py`
 moved it.)
@@ -31,7 +31,7 @@ After compaction, each compacted day (without a recovery marker) gets its trade 
 completed from Kalshi's public REST trade history (`compactor/trades.py`): every recorded trade
 gets Kalshi's own timestamp (`kalshi_ts`, matched by `trade_id`), trades the recorder never
 received are added with `source="rest"` (and `ts` null), and the file is re-sorted by Kalshi time.
-Marker: `kalshi/history/_manifests/channel=trade_recovery/sport=S/date=D.json`. No Kalshi keys
+Marker: `kalshi/history/_manifests/sport=S/channel=trade_recovery/date=D.json`. No Kalshi keys
 needed. Dec 4 dry run: ~6.5 min, 1,764 REST calls; recovered 3.5–5.4% missing trades per sport
 (more for NFL, whose markets traded before the recorder started that day).
 

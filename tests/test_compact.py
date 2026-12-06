@@ -72,7 +72,7 @@ def test_splits_by_game_types_columns_and_writes_manifest(s3):
     res = compact(s3, "b", before="2026-12-05")
     assert res["rows"] == 4 and res["games"] == 2 and res["failed_groups"] == 0
     assert history_key("orderbook_delta", "nba", D, "26DEC04PHIATL") == \
-        "kalshi/history/channel=orderbook_delta/sport=nba/date=2026-12-04/game=26DEC04PHIATL/part-0.parquet"
+        "kalshi/history/sport=nba/channel=orderbook_delta/date=2026-12-04/game=26DEC04PHIATL/part-0.parquet"
     g = hist(s3, GM)                                                          # both series of the game, one file
     assert g.market_ticker.tolist() == [f"{GM}-PHI", f"{TT}-PHI112", f"{GM}-ATL"]   # chronological source order
     assert g.event_ticker.tolist() == [GM, TT, GM]

@@ -1,9 +1,11 @@
 """One-off (2026-12-06): move history from the old per-event layout to the per-game layout.
 
-  old  kalshi/history/sport=S/event=E/channel=C/date=D/part-0.parquet
-       kalshi/history/_manifests/sport=S/channel=C/date=D.json
-  new  kalshi/history/channel=C/sport=S/date=D/game=G/part-0.parquet
-       kalshi/history/_manifests/channel=C/sport=S/date=D.json
+  old      kalshi/history/sport=S/event=E/channel=C/date=D/part-0.parquet
+           kalshi/history/_manifests/sport=S/channel=C/date=D.json
+  interim  kalshi/history/channel=C/sport=S/date=D/game=G/part-0.parquet     (used for a few hours)
+           kalshi/history/_manifests/channel=C/sport=S/date=D.json
+  new      kalshi/history/sport=S/channel=C/date=D/game=G/part-0.parquet
+           kalshi/history/_manifests/sport=S/channel=C/date=D.json
 
 Each game's event files (one per series) are merged into one file per channel/game/day, sorted
 chronologically (trades by Kalshi time), and row counts are checked. Old manifests/markers are
@@ -11,7 +13,8 @@ rewritten at the new paths. Old objects are deleted only after every new file is
 verified (S3 versioning keeps them recoverable for 30 days).
 
     python -m compactor.migrate_layout            # dry run: print the plan
-    python -m compactor.migrate_layout --apply
+    python -m compactor.migrate_layout --apply    # old per-event layout -> new
+    python -m compactor.migrate_layout --interim --apply   # interim channel-first layout -> new (plain copies)
 """
 from __future__ import annotations
 
@@ -93,6 +96,35 @@ def migrate(s3, bucket, apply=False) -> dict:
     return {"files": len(groups), "manifests": len(manifests), "deleted": len(old_done), "applied": True}
 
 
+INTERIM_FILE = re.compile(rf"^{HISTORY}/channel=([^/]+)/sport=([^/]+)/date=([^/]+)/game=([^/]+)/part-0\.parquet$")
+INTERIM_MANIFEST = re.compile(rf"^{HISTORY}/_manifests/channel=([^/]+)/sport=([^/]+)/date=([^/]+)\.json$")
+
+
+def from_interim(s3, bucket, apply=False) -> dict:
+    """channel-first interim layout -> sport-first: same files, new keys (server-side copies)."""
+    moves = []
+    for k in _list(s3, bucket, f"{HISTORY}/"):
+        m = INTERIM_FILE.match(k)
+        if m:
+            channel, sport, date, game = m.groups()
+            moves.append((k, history_key(channel, sport, date, game)))
+            continue
+        m = INTERIM_MANIFEST.match(k)
+        if m:
+            channel, sport, date = m.groups()
+            moves.append((k, recovery_key(sport, date) if channel == "trade_recovery" else manifest_key(channel, sport, date)))
+    log.info("interim layout: %d objects to move, e.g. %s -> %s", len(moves), *(moves[0] if moves else ("-", "-")))
+    if not apply:
+        return {"moves": len(moves), "applied": False}
+    for src, dst in moves:
+        s3.copy_object(Bucket=bucket, Key=dst, CopySource={"Bucket": bucket, "Key": src})
+        if s3.head_object(Bucket=bucket, Key=dst)["ContentLength"] != s3.head_object(Bucket=bucket, Key=src)["ContentLength"]:
+            raise RuntimeError(f"{dst}: size mismatch after copy")
+    _delete(s3, bucket, [src for src, _ in moves])
+    log.info("moved %d objects", len(moves))
+    return {"moves": len(moves), "applied": True}
+
+
 def main():
     try:
         from dotenv import load_dotenv
@@ -101,10 +133,12 @@ def main():
         pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--interim", action="store_true", help="move the interim channel-first layout")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
     s3 = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
-    print(migrate(s3, os.environ["AWS_S3_BUCKET"], apply=a.apply))
+    fn = from_interim if a.interim else migrate
+    print(fn(s3, os.environ["AWS_S3_BUCKET"], apply=a.apply))
 
 
 if __name__ == "__main__":

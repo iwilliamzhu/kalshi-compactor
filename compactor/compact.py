@@ -2,13 +2,13 @@
 Streaming compaction of kalshi-recorder live files into per-game history files.
 
   source  kalshi/live/sport=S/channel=C/date=D/{epoch_ms}.parquet                one file per sport/channel/flush
-  target  kalshi/history/channel=C/sport=S/date=D/game=G/part-0.parquet          one file per channel/game/day
-  record  kalshi/history/_manifests/channel=C/sport=S/date=D.json                what went into a group's files
+  target  kalshi/history/sport=S/channel=C/date=D/game=G/part-0.parquet          one file per channel/game/day
+  record  kalshi/history/_manifests/sport=S/channel=C/date=D.json                what went into a group's files
 
 date = US sports day in Central time (rolls over at 5am CT), as written by the recorder.
 game = the event ticker without its series, e.g. 26DEC05BOSDET: one file holds every series of
        that game (game winner, spread, total, team totals); market_ticker / event_ticker say which.
-Channel first, so cross-game studies (one channel over many games/days) list only what they need.
+Sport, then channel, so cross-game studies (one channel over many games/days) list only what they need.
 
 Memory stays bounded however big a day is: source files are read one at a time, typed with
 pyarrow, split by game, and appended to one local ParquetWriter per game. Finished game
@@ -69,11 +69,11 @@ def sports_day(now: datetime | None = None) -> str:
 
 
 def history_key(channel, sport, date, game):
-    return f"{HISTORY}/channel={channel}/sport={sport}/date={date}/game={game}/part-0.parquet"
+    return f"{HISTORY}/sport={sport}/channel={channel}/date={date}/game={game}/part-0.parquet"
 
 
 def manifest_key(channel, sport, date):
-    return f"{HISTORY}/_manifests/channel={channel}/sport={sport}/date={date}.json"
+    return f"{HISTORY}/_manifests/sport={sport}/channel={channel}/date={date}.json"
 
 
 def game_of(event: str) -> str:
